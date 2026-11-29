@@ -1,5 +1,6 @@
 package com.dsh.hongguo;
 
+import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -36,12 +37,16 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static final long FAKE_DELAY_MS = 900L;
 
+    /** 当前前台 Activity，用来在广告弹出时干掉它 */
+    private static volatile Activity sTopActivity;
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!PKG.equals(lp.packageName)) {
             return;
         }
-        log("载入 " + lp.packageName + " v3");
+        log("载入 " + lp.packageName + " v4");
+        hookActivityTracker();
         batchHookAdSwitches(lp);
         hookRewardFlow(lp);
     }
@@ -125,6 +130,7 @@ public class Hook implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object impl = param.thisObject;
+                    killAdActivity();
                     if (impl != null) scheduleFakeReward(impl);
                 }
             });
@@ -182,6 +188,55 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             }
         }, FAKE_DELAY_MS);
+    }
+
+    /** 跟踪当前前台 Activity */
+    private void hookActivityTracker() {
+        try {
+            XposedBridge.hookAllMethods(Activity.class, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object o = param.thisObject;
+                    if (o instanceof Activity) {
+                        sTopActivity = (Activity) o;
+                    }
+                }
+            });
+            log("Activity 跟踪已挂");
+        } catch (Throwable t) {
+            log("Activity 跟踪失败: " + t);
+        }
+    }
+
+    /** 广告一弹出来就关掉它的界面 */
+    private void killAdActivity() {
+        final Activity a = sTopActivity;
+        if (a == null || a.isFinishing()) return;
+        String cls = a.getClass().getName();
+        boolean isAd = false;
+        // 广告 SDK 的 Activity 一般不在红果自己的包名下，或者类名带 ad/splash
+        if (!cls.startsWith("com.dragon.read.")) {
+            if (cls.contains("sdk") || cls.contains("bytedance") || cls.contains("ss.android")
+                    || cls.contains("ad") || cls.contains("webview") || cls.contains("WebView")) {
+                isAd = true;
+            }
+        }
+        if (cls.toLowerCase().contains("splash") || cls.toLowerCase().contains("rewardad")) {
+            isAd = true;
+        }
+        if (!isAd) return;
+
+        log("关闭广告界面: " + cls);
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!a.isFinishing()) a.finish();
+                } catch (Throwable t) {
+                    log("finish 失败: " + t);
+                }
+            }
+        }, 150);
     }
 
     // ---------- 反射工具 ----------
