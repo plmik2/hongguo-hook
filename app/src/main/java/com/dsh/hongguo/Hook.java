@@ -1,9 +1,11 @@
 package com.dsh.hongguo;
 
 import android.app.Activity;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -15,15 +17,20 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 红果短剧（com.phoenix.read）去广告模块 v6
+ * 红果短剧（com.phoenix.read）去广告模块 v7
  *
  * v5 = NsAdImpl 批量开关 + RewardDisplayImpl 伪造奖励 + Activity 跟踪。
- * v6 增加两条「权限根」：
- *   1) PrivilegeManager 的免广告 native 方法一律强制 true
- *      （isForeverNoAd / hasNoAdPrivilege / hasNoAdFollAllScene /
- *        hasNoAdForShortSeries / hasNoAdReadConsumptionPrivilege / isNoAd(String)）
- *   2) AcctManager.getFreeAdExpire / getFreeAdLeft 直接给远期时间戳
- *      —— 这两个是 public final，读的是 userModel 字段，改返回值最省事
+ * v6 = PrivilegeManager 免广告 native + AcctManager 免广告时长。
+ *     实测：判定开关全挂上了，广告还是会弹——因为真正的广告是独立 Activity：
+ *       - com.dragon.read.ad.openingscreenad.OpeningScreenADActivity（开屏）
+ *       - com.ss.android.excitingvideo.ExcitingVideoActivity（激励视频）
+ *
+ * v7 直接掐两头：
+ *   1) hook ExcitingVideoAd.startExcitingVideo(Config, model.a, IRewardCompleteListener)
+ *      不启动任何界面，直接回调 onShow / onRewardComplete / onClose，
+ *      上层流程照常往下走，但用户一帧广告都看不到。
+ *   2) 全局 hook Activity.onCreate 兜底：命中广告 Activity 类名就当场 finish，
+ *      顺手从它的字段里翻出 IRewardCompleteListener 补一次奖励回调。
  *
  * 注意：红果内置了混淆过的假 XposedHelpers / XposedBridge（缺 hookAllMethods），
  * 所以全程只用 Class.forName + getDeclaredMethod + XposedBridge.hookMethod。
@@ -40,6 +47,12 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String CLS_ACCT =
             "com.dragon.read.user.AcctManager";
 
+    /** v7 新增：激励视频 SDK 侧 */
+    private static final String CLS_EV_AD = "com.ss.android.excitingvideo.ExcitingVideoAd";
+    private static final String CLS_EV_LISTENER = "com.ss.android.excitingvideo.IRewardCompleteListener";
+    private static final String CLS_EV_PARAMS =
+            "com.ss.android.excitingvideo.IRewardCompleteListener$RewardCompleteParams";
+
     /** 2100-01-01，用来伪造"免广告有效期" */
     private static final long FAR_FUTURE = 4102444800000L;
     private static final long FAKE_DELAY_MS = 900L;
@@ -47,27 +60,200 @@ public class Hook implements IXposedHookLoadPackage {
     /** 当前前台 Activity，用来在广告弹出时干掉它 */
     private static volatile Activity sTopActivity;
 
+    /** 广告 Activity 类名特征（全小写匹配） */
+    private static final String[] AD_ACTIVITY_HINTS = {
+            "openingscreenad",
+            "excitingvideo",
+            "splashad",
+    };
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!PKG.equals(lp.packageName)) {
             return;
         }
-        log("===== 载入 " + lp.packageName + " v6 =====");
+        log("===== 载入 " + lp.packageName + " v7 =====");
         hookActivityTracker();
+        hookAdActivityKiller(lp);
+        hookExcitingVideo(lp);
         hookPrivilege(lp);
         hookAcctFreeAd(lp);
         batchHookAdSwitches(lp);
         hookRewardFlow(lp);
-        log("===== v6 挂载流程结束 =====");
+        log("===== v7 挂载流程结束 =====");
     }
 
-    // ---------------- v6 新增：免广告权限根 ----------------
+    // ================= v7 核心：激励视频直接跳过 =================
 
     /**
-     * PrivilegeManager 里这几个方法在 smali 里是 public native，
-     * 但由 JNI 实现，ART 层仍可 hook （LSPosed 支持替换 native 的 Java 声明）。
-     * 单个失败只记日志，不影响其他。
+     * ExcitingVideoAd.startExcitingVideo(Config, model.a, IRewardCompleteListener)
+     * 是所有播放路径的汇合点。不让它往下走，界面就不会出现；
+     * 手动把 onShow / onRewardComplete / onClose 回调补齐，上层逻辑不会卡住。
      */
+    private void hookExcitingVideo(XC_LoadPackage.LoadPackageParam lp) {
+        Class<?> ad = findClass(CLS_EV_AD, lp.classLoader);
+        if (ad == null) {
+            log("找不到 ExcitingVideoAd");
+            return;
+        }
+        Method target = null;
+        try {
+            for (Method m : ad.getDeclaredMethods()) {
+                if (!"startExcitingVideo".equals(m.getName())) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 3 && CLS_EV_LISTENER.equals(ps[2].getName())) {
+                    target = m;
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            log("遍历 startExcitingVideo 失败: " + t);
+        }
+        if (target == null) {
+            log("startExcitingVideo(3参) 未找到");
+            return;
+        }
+        try {
+            target.setAccessible(true);
+            XposedBridge.hookMethod(target, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object listener = (param.args != null && param.args.length > 2) ? param.args[2] : null;
+                    log("拦截 startExcitingVideo，listener=" + (listener == null ? "null" : listener.getClass().getName()));
+                    param.setResult(null);
+                    if (listener != null) {
+                        fireReward(listener);
+                    }
+                }
+            });
+            log("激励视频跳过已挂: startExcitingVideo(Config, a, Listener)");
+        } catch (Throwable t) {
+            log("hook startExcitingVideo 失败: " + t);
+        }
+    }
+
+    /** 依次补齐 展示 / 奖励 / 关闭 三个回调 */
+    private void fireReward(final Object listener) {
+        if (listener == null) return;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClassLoader cl = listener.getClass().getClassLoader();
+                    invokeOn(listener, "onShow", new Class<?>[]{int.class, int.class}, new Object[]{1, 0});
+
+                    Object params = buildRewardParams(cl);
+                    if (params != null) {
+                        invokeOn(listener, "onRewardComplete",
+                                new Class<?>[]{int.class, params.getClass()}, new Object[]{0, params});
+                    }
+                    log("已伪造激励视频奖励回调");
+                } catch (Throwable t) {
+                    log("伪造奖励回调异常: " + t);
+                }
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        invokeOn(listener, "onClose", new Class<?>[0], new Object[0]);
+                    }
+                }, 200);
+            }
+        }, 80);
+    }
+
+    private Object buildRewardParams(ClassLoader cl) {
+        try {
+            Class<?> pc = Class.forName(CLS_EV_PARAMS, false, cl);
+            Constructor<?> ct = pc.getDeclaredConstructor(int.class, int.class);
+            ct.setAccessible(true);
+            return ct.newInstance(30, 0);
+        } catch (Throwable t) {
+            log("构造 RewardCompleteParams 失败: " + t);
+            return null;
+        }
+    }
+
+    // ================= v7 兜底：广告 Activity 一创建就关 =================
+
+    private void hookAdActivityKiller(XC_LoadPackage.LoadPackageParam lp) {
+        Method onCreate = findMethod(Activity.class, "onCreate", Bundle.class);
+        if (onCreate == null) {
+            log("Activity.onCreate 未找到");
+            return;
+        }
+        try {
+            XposedBridge.hookMethod(onCreate, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    final Object o = param.thisObject;
+                    if (!(o instanceof Activity)) return;
+                    final Activity a = (Activity) o;
+                    String cn = a.getClass().getName();
+                    String low = cn.toLowerCase();
+                    boolean hit = false;
+                    for (String h : AD_ACTIVITY_HINTS) {
+                        if (low.contains(h)) { hit = true; break; }
+                    }
+                    if (!hit && low.endsWith("adactivity")) hit = true;
+                    if (!hit) return;
+
+                    log("拦截广告界面: " + cn);
+                    // 激励视频先试着从 Activity 字段里翻出奖励回调补一刀
+                    try {
+                        Class<?> L = Class.forName(CLS_EV_LISTENER, false, a.getClassLoader());
+                        Object listener = findListener(a, L);
+                        if (listener != null) {
+                            log("在 " + cn + " 里找到奖励回调，补发");
+                            fireReward(listener);
+                        }
+                    } catch (Throwable ignore) {
+                    }
+                    new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (!a.isFinishing()) a.finish();
+                            } catch (Throwable t) {
+                                log("finish 失败: " + t);
+                            }
+                        }
+                    }, 60);
+                }
+            });
+            log("广告 Activity 拦截已挂");
+        } catch (Throwable t) {
+            log("hook Activity.onCreate 失败: " + t);
+        }
+    }
+
+    /** 在对象自身及其父类的字段里找实现了 listenerCls 的值 */
+    private Object findListener(Object host, Class<?> listenerCls) {
+        if (host == null || listenerCls == null) return null;
+        Class<?> c = host.getClass();
+        while (c != null && c != Object.class) {
+            Field[] fs;
+            try {
+                fs = c.getDeclaredFields();
+            } catch (Throwable t) {
+                c = c.getSuperclass();
+                continue;
+            }
+            for (Field f : fs) {
+                try {
+                    if (!listenerCls.isAssignableFrom(f.getType())) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(host);
+                    if (v != null) return v;
+                } catch (Throwable ignore) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    // ---------------- v6：免广告权限根 ----------------
+
     private void hookPrivilege(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_PRIV, lp.classLoader);
         if (c == null) {
@@ -90,7 +276,6 @@ public class Hook implements IXposedHookLoadPackage {
         log("PrivilegeManager 免广告挂载 " + ok + "/" + (noArg.length + 1));
     }
 
-    /** AcctManager 的免广告时长字段 */
     private void hookAcctFreeAd(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_ACCT, lp.classLoader);
         if (c == null) {
@@ -104,7 +289,7 @@ public class Hook implements IXposedHookLoadPackage {
         log("AcctManager 免广告时长挂载 " + ok + "/3");
     }
 
-    // ---------------- v5 保留：NsAdImpl 批量开关 ----------------
+    // ---------------- v5：NsAdImpl 批量开关 ----------------
 
     private void batchHookAdSwitches(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_AD_IMPL, lp.classLoader);
@@ -144,7 +329,6 @@ public class Hook implements IXposedHookLoadPackage {
     private Boolean decideValue(String lname) {
         if (lname.contains("loadad") || lname.contains("downloadad")) return null;
         if (lname.contains("adapt") || lname.contains("address") || lname.contains("head")) return null;
-        // read + ad 多半不是广告语义，保守放过
         if (lname.contains("readad") && !lname.contains("readerad")) {
             if (!lname.startsWith("enable") && !lname.startsWith("check")
                     && !lname.startsWith("can") && !lname.startsWith("is")) {
@@ -160,7 +344,7 @@ public class Hook implements IXposedHookLoadPackage {
         return null;
     }
 
-    // ---------------- v5 保留：激励视频伪造奖励 ----------------
+    // ---------------- v5：RewardDisplayImpl 伪造奖励（兜底） ----------------
 
     private void hookRewardFlow(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_REWARD, lp.classLoader);
@@ -234,7 +418,8 @@ public class Hook implements IXposedHookLoadPackage {
         }, FAKE_DELAY_MS);
     }
 
-    /** 跟踪当前前台 Activity */
+    // ---------------- Activity 跟踪 ----------------
+
     private void hookActivityTracker() {
         Method mOnResume = findMethod(Activity.class, "onResume");
         if (mOnResume == null) {
@@ -257,24 +442,20 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    /** 广告一弹出来就关掉它的界面 */
+    /** 老版粗暴关界面，留着当第三道保险 */
     private void killAdActivity() {
         final Activity a = sTopActivity;
         if (a == null || a.isFinishing()) return;
         String cls = a.getClass().getName();
+        String low = cls.toLowerCase();
         boolean isAd = false;
-        if (!cls.startsWith("com.dragon.read.")) {
-            if (cls.contains("sdk") || cls.contains("bytedance") || cls.contains("ss.android")
-                    || cls.contains("ad") || cls.contains("webview") || cls.contains("WebView")) {
-                isAd = true;
-            }
+        for (String h : AD_ACTIVITY_HINTS) {
+            if (low.contains(h)) { isAd = true; break; }
         }
-        if (cls.toLowerCase().contains("splash") || cls.toLowerCase().contains("rewardad")) {
-            isAd = true;
-        }
+        if (low.endsWith("adactivity")) isAd = true;
         if (!isAd) return;
 
-        log("关闭广告界面: " + cls);
+        log("关闭广告界面(兜底): " + cls);
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -316,12 +497,31 @@ public class Hook implements IXposedHookLoadPackage {
         return null;
     }
 
-    /** 把某个 boolean 方法钉死成 value */
+    /** 从 target 的实际类往上找同名同参方法并调用 */
+    private void invokeOn(Object target, String name, Class<?>[] types, Object[] args) {
+        if (target == null) return;
+        Class<?> c = target.getClass();
+        while (c != null && c != Object.class) {
+            try {
+                Method m = c.getDeclaredMethod(name, types);
+                m.setAccessible(true);
+                m.invoke(target, args);
+                log("回调 " + name + " 成功");
+                return;
+            } catch (NoSuchMethodException e) {
+                c = c.getSuperclass();
+            } catch (Throwable t) {
+                log("回调 " + name + " 失败: " + t);
+                return;
+            }
+        }
+        log("回调 " + name + " 未找到");
+    }
+
     private boolean forceBool(Class<?> c, String name, Class<?>... types) {
         return forceConst(c, name, Boolean.TRUE, types);
     }
 
-    /** 把方法返回值钉死成常量 */
     private boolean forceConst(Class<?> c, String name, Object value, Class<?>... types) {
         Method m = findMethod(c, name, types);
         if (m == null) {
