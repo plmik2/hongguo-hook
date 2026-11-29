@@ -45,7 +45,7 @@ public class Hook implements IXposedHookLoadPackage {
         if (!PKG.equals(lp.packageName)) {
             return;
         }
-        log("载入 " + lp.packageName + " v4");
+        log("载入 " + lp.packageName + " v5");
         hookActivityTracker();
         batchHookAdSwitches(lp);
         hookRewardFlow(lp);
@@ -192,8 +192,14 @@ public class Hook implements IXposedHookLoadPackage {
 
     /** 跟踪当前前台 Activity */
     private void hookActivityTracker() {
+        // 注意：红果的假 XposedBridge 没有 hookAllMethods，只能用 hookMethod(Member, cb)
+        Method mOnResume = findMethod(Activity.class, "onResume");
+        if (mOnResume == null) {
+            log("Activity.onResume 未找到");
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(Activity.class, "onResume", new XC_MethodHook() {
+            XposedBridge.hookMethod(mOnResume, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object o = param.thisObject;
@@ -202,7 +208,7 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("Activity 跟踪已挂");
+            log("Activity 跟踪已挂(反射版)");
         } catch (Throwable t) {
             log("Activity 跟踪失败: " + t);
         }
