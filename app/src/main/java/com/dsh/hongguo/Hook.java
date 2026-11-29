@@ -15,17 +15,18 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 红果短剧（com.phoenix.read）跳广告模块 v3
+ * 红果短剧（com.phoenix.read）去广告模块 v6
  *
- * v2 已经能挂上 7 个方法，但部分广告位仍在播 —— 因为红果的广告开关散落在
- * NsAdImpl 的几十个 enableXxx / checkXxx 方法里，逐个写死挂不完。
+ * v5 = NsAdImpl 批量开关 + RewardDisplayImpl 伪造奖励 + Activity 跟踪。
+ * v6 增加两条「权限根」：
+ *   1) PrivilegeManager 的免广告 native 方法一律强制 true
+ *      （isForeverNoAd / hasNoAdPrivilege / hasNoAdFollAllScene /
+ *        hasNoAdForShortSeries / hasNoAdReadConsumptionPrivilege / isNoAd(String)）
+ *   2) AcctManager.getFreeAdExpire / getFreeAdLeft 直接给远期时间戳
+ *      —— 这两个是 public final，读的是 userModel 字段，改返回值最省事
  *
- * v3 改成「按名字模式批量扫」：遍历 NsAdImpl 全部返回 boolean 的 public 方法，
- * 命中广告语义规则的一律替换返回值。规则：
- *   enable*Ad / can*Ad / check*Ad / isAd*  → false（关闭）
- *   *AdDisable / getBannerNoAdConfig / *NoAdConfig → true（"已经禁用了"）
- *
- * 激励视频的奖励链路沿用 v2 的伪造回调。
+ * 注意：红果内置了混淆过的假 XposedHelpers / XposedBridge（缺 hookAllMethods），
+ * 所以全程只用 Class.forName + getDeclaredMethod + XposedBridge.hookMethod。
  */
 public class Hook implements IXposedHookLoadPackage {
 
@@ -34,7 +35,13 @@ public class Hook implements IXposedHookLoadPackage {
             "com.dragon.read.component.biz.impl.NsAdImpl";
     private static final String CLS_REWARD =
             "com.dragon.read.ad.tomato.reward.impl.RewardDisplayImpl";
+    private static final String CLS_PRIV =
+            "com.dragon.read.component.biz.impl.privilege.PrivilegeManager";
+    private static final String CLS_ACCT =
+            "com.dragon.read.user.AcctManager";
 
+    /** 2100-01-01，用来伪造"免广告有效期" */
+    private static final long FAR_FUTURE = 4102444800000L;
     private static final long FAKE_DELAY_MS = 900L;
 
     /** 当前前台 Activity，用来在广告弹出时干掉它 */
@@ -45,15 +52,60 @@ public class Hook implements IXposedHookLoadPackage {
         if (!PKG.equals(lp.packageName)) {
             return;
         }
-        log("载入 " + lp.packageName + " v5");
+        log("===== 载入 " + lp.packageName + " v6 =====");
         hookActivityTracker();
+        hookPrivilege(lp);
+        hookAcctFreeAd(lp);
         batchHookAdSwitches(lp);
         hookRewardFlow(lp);
+        log("===== v6 挂载流程结束 =====");
     }
 
+    // ---------------- v6 新增：免广告权限根 ----------------
+
     /**
-     * 批量 hook NsAdImpl 里所有布尔型广告开关
+     * PrivilegeManager 里这几个方法在 smali 里是 public native，
+     * 但由 JNI 实现，ART 层仍可 hook （LSPosed 支持替换 native 的 Java 声明）。
+     * 单个失败只记日志，不影响其他。
      */
+    private void hookPrivilege(XC_LoadPackage.LoadPackageParam lp) {
+        Class<?> c = findClass(CLS_PRIV, lp.classLoader);
+        if (c == null) {
+            log("找不到 PrivilegeManager");
+            return;
+        }
+        int ok = 0;
+        String[] noArg = {
+                "isForeverNoAd",
+                "hasNoAdPrivilege",
+                "hasNoAdFollAllScene",
+                "hasNoAdForShortSeries",
+                "hasNoAdReadConsumptionPrivilege",
+                "isVip",
+        };
+        for (String name : noArg) {
+            if (forceBool(c, name, new Class<?>[0])) ok++;
+        }
+        if (forceBool(c, "isNoAd", new Class<?>[]{String.class})) ok++;
+        log("PrivilegeManager 免广告挂载 " + ok + "/" + (noArg.length + 1));
+    }
+
+    /** AcctManager 的免广告时长字段 */
+    private void hookAcctFreeAd(XC_LoadPackage.LoadPackageParam lp) {
+        Class<?> c = findClass(CLS_ACCT, lp.classLoader);
+        if (c == null) {
+            log("找不到 AcctManager");
+            return;
+        }
+        int ok = 0;
+        if (forceConst(c, "getFreeAdExpire", FAR_FUTURE, new Class<?>[0])) ok++;
+        if (forceConst(c, "getFreeAdLeft", FAR_FUTURE, new Class<?>[0])) ok++;
+        if (forceConst(c, "getFreeAdDay", 365f, new Class<?>[0])) ok++;
+        log("AcctManager 免广告时长挂载 " + ok + "/3");
+    }
+
+    // ---------------- v5 保留：NsAdImpl 批量开关 ----------------
+
     private void batchHookAdSwitches(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_AD_IMPL, lp.classLoader);
         if (c == null) {
@@ -73,8 +125,7 @@ public class Hook implements IXposedHookLoadPackage {
             try {
                 if (m.getReturnType() != boolean.class) continue;
                 if (Modifier.isAbstract(m.getModifiers())) continue;
-                String name = m.getName();
-                String lname = name.toLowerCase();
+                String lname = m.getName().toLowerCase();
                 if (!lname.contains("ad")) continue;
 
                 Boolean target = decideValue(lname);
@@ -87,37 +138,30 @@ public class Hook implements IXposedHookLoadPackage {
                 // 单个失败不影响其他
             }
         }
-        log("批量 hook 完成: 挂上 " + hooked + " 个，跳过 " + skipped + " 个");
+        log("NsAdImpl 批量 hook: 挂上 " + hooked + " 个，跳过 " + skipped + " 个");
     }
 
-    /**
-     * 根据方法名决定该返回什么值。返回 null 表示不处理（语义不明确，别乱改）。
-     */
     private Boolean decideValue(String lname) {
-        // 这些名字里的 "ad" 不是广告语义，跳过
         if (lname.contains("loadad") || lname.contains("downloadad")) return null;
-        if (lname.contains("adapt") || lname.contains("address") || lname.contains("head")
-                || lname.contains("readad") && !lname.contains("readerad")) {
-            // read + ad 可能是 "already read" 之类，保守跳过
+        if (lname.contains("adapt") || lname.contains("address") || lname.contains("head")) return null;
+        // read + ad 多半不是广告语义，保守放过
+        if (lname.contains("readad") && !lname.contains("readerad")) {
             if (!lname.startsWith("enable") && !lname.startsWith("check")
                     && !lname.startsWith("can") && !lname.startsWith("is")) {
                 return null;
             }
         }
-
-        // 语义是「是否禁用广告」→ 返回 true 表示已禁用
         if (lname.contains("disable") || lname.contains("noadconfig")) return Boolean.TRUE;
-        // 语义是「是否允许/展示广告」→ 返回 false
         if (lname.startsWith("enable") || lname.startsWith("can")
                 || lname.startsWith("check") || lname.startsWith("is")) {
-            // 例外：这些是"判断某个 Activity 是不是广告页"，改 false 会破坏功能
             if (lname.contains("activity") || lname.contains("browser")) return null;
             return Boolean.FALSE;
         }
         return null;
     }
 
-    /** 激励视频：跳过播放但发奖励（沿用 v2） */
+    // ---------------- v5 保留：激励视频伪造奖励 ----------------
+
     private void hookRewardFlow(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c = findClass(CLS_REWARD, lp.classLoader);
         if (c == null) {
@@ -192,7 +236,6 @@ public class Hook implements IXposedHookLoadPackage {
 
     /** 跟踪当前前台 Activity */
     private void hookActivityTracker() {
-        // 注意：红果的假 XposedBridge 没有 hookAllMethods，只能用 hookMethod(Member, cb)
         Method mOnResume = findMethod(Activity.class, "onResume");
         if (mOnResume == null) {
             log("Activity.onResume 未找到");
@@ -220,7 +263,6 @@ public class Hook implements IXposedHookLoadPackage {
         if (a == null || a.isFinishing()) return;
         String cls = a.getClass().getName();
         boolean isAd = false;
-        // 广告 SDK 的 Activity 一般不在红果自己的包名下，或者类名带 ad/splash
         if (!cls.startsWith("com.dragon.read.")) {
             if (cls.contains("sdk") || cls.contains("bytedance") || cls.contains("ss.android")
                     || cls.contains("ad") || cls.contains("webview") || cls.contains("WebView")) {
@@ -272,6 +314,34 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable ignore) {
         }
         return null;
+    }
+
+    /** 把某个 boolean 方法钉死成 value */
+    private boolean forceBool(Class<?> c, String name, Class<?>... types) {
+        return forceConst(c, name, Boolean.TRUE, types);
+    }
+
+    /** 把方法返回值钉死成常量 */
+    private boolean forceConst(Class<?> c, String name, Object value, Class<?>... types) {
+        Method m = findMethod(c, name, types);
+        if (m == null) {
+            log("未找到 " + name + sig(types));
+            return false;
+        }
+        try {
+            XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(value));
+            log("hook " + name + sig(types) + " -> " + value);
+            return true;
+        } catch (Throwable t) {
+            log("hook " + name + " 失败: " + t);
+            return false;
+        }
+    }
+
+    private String sig(Class<?>[] types) {
+        StringBuilder sb = new StringBuilder("(");
+        for (Class<?> t : types) sb.append(t.getSimpleName());
+        return sb.append(")").toString();
     }
 
     private void setInt(Object obj, String field, int v) {
